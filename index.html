@@ -200,14 +200,18 @@
   #md-preview img { max-width: 100%; }
   #md-preview hr { border: none; border-top: 1px solid #eaecef; margin: 16px 0; }
 
-  /* PlantUML 嵌入块 */
-  .plantuml-block {
+  /* 图表嵌入块 */
+  .plantuml-block, .mermaid-block {
     margin: 14px 0; padding: 12px;
     background: #fafbfc; border: 1px solid #eaecef;
-    border-radius: 6px; text-align: center;
+    border-radius: 6px; text-align: center; overflow-x: auto;
   }
-  .plantuml-block svg, .plantuml-block img { max-width: 100%; height: auto; }
-  .plantuml-block .ph { color: #999; font-size: 12px; padding: 20px; }
+  .plantuml-block svg, .plantuml-block img, .mermaid-block svg {
+    max-width: 100%; height: auto;
+  }
+  .plantuml-block .ph, .mermaid-block .ph {
+    color: #999; font-size: 12px; padding: 20px;
+  }
 
   .err {
     color: var(--danger); padding: 10px 14px;
@@ -755,6 +759,10 @@ function buildMdRenderer() {
       const b64 = btoa(unescape(encodeURIComponent(code)));
       return `<div class="plantuml-block" data-code="${b64}"><div class="ph">PlantUML 渲染中…</div></div>`;
     }
+    if (l === 'mermaid') {
+      const b64 = btoa(unescape(encodeURIComponent(code)));
+      return `<div class="mermaid-block" data-code="${b64}"><div class="ph">Mermaid 渲染中…</div></div>`;
+    }
     if (l === 'json' || l === 'json5') {
       const b64 = btoa(unescape(encodeURIComponent(code)));
       return `<div class="json-block" data-code="${b64}"></div>`;
@@ -804,6 +812,27 @@ async function hydratePlantUML(root) {
   const blocks = [...root.querySelectorAll('.plantuml-block[data-code]')];
   if (!blocks.length) return { total: 0, ok: 0, err: 0 };
   const results = await Promise.allSettled(blocks.map(renderOnePuml));
+  const ok = results.filter(r => r.status === 'fulfilled' && r.value === 'ok').length;
+  return { total: results.length, ok, err: results.length - ok };
+}
+let mdMermaidRenderSeq = 0;
+async function hydrateMermaidBlocks(root) {
+  const blocks = [...root.querySelectorAll('.mermaid-block[data-code]')];
+  if (!blocks.length) return { total: 0, ok: 0, err: 0 };
+  ensureMermaidInit();
+  const results = await Promise.allSettled(blocks.map(async el => {
+    const code = decodeURIComponent(escape(atob(el.dataset.code)));
+    const id = `md-mermaid-${Date.now().toString(36)}-${mdMermaidRenderSeq++}`;
+    try {
+      const { svg } = await mermaid.render(id, code);
+      el.innerHTML = svg;
+      return 'ok';
+    } catch (e) {
+      const msg = (e && e.message) ? e.message : String(e);
+      el.innerHTML = `<div class="err">Mermaid 渲染失败：${escapeHtml(msg)}</div>`;
+      return 'err';
+    }
+  }));
   const ok = results.filter(r => r.status === 'fulfilled' && r.value === 'ok').length;
   return { total: results.length, ok, err: results.length - ok };
 }
@@ -904,24 +933,42 @@ function persistMdCurrent() {
 }
 
 let mdTimer = null;
+let mdRenderGeneration = 0;
+async function renderMdNow() {
+  const generation = ++mdRenderGeneration;
+  mdPreview.innerHTML = renderMarkdown(mdEditor.value);
+  bindMdAnchors();
+  hydrateJsonBlocks(mdPreview);
+  const [puml, mermaidResult] = await Promise.all([
+    hydratePlantUML(mdPreview),
+    hydrateMermaidBlocks(mdPreview),
+  ]);
+  if (generation !== mdRenderGeneration) return { puml, mermaid: mermaidResult };
+
+  const total = puml.total + mermaidResult.total;
+  const ok = puml.ok + mermaidResult.ok;
+  const err = puml.err + mermaidResult.err;
+  if (!total) {
+    mdStatus.textContent = '已渲染';
+    mdStatus.style.color = 'var(--accent-2)';
+  } else if (!err) {
+    mdStatus.textContent = `已渲染（含 ${total} 图）`;
+    mdStatus.style.color = 'var(--accent-2)';
+  } else {
+    mdStatus.textContent = `图示 ${ok}/${total} 成功`;
+    mdStatus.style.color = 'var(--warn)';
+  }
+  return { puml, mermaid: mermaidResult };
+}
 function doMdRender() {
   mdCharCnt.textContent = `${mdEditor.value.length} 字`;
   mdStatus.textContent = '渲染中…'; mdStatus.style.color = 'var(--accent)';
   clearTimeout(mdTimer);
-  mdTimer = setTimeout(() => {
-    mdPreview.innerHTML = renderMarkdown(mdEditor.value);
-    bindMdAnchors();
-    hydrateJsonBlocks(mdPreview);
-    const blockCount = mdPreview.querySelectorAll('.plantuml-block[data-code]').length;
-    mdStatus.textContent = '已渲染'; mdStatus.style.color = 'var(--accent-2)';
-    if (blockCount) {
-      mdStatus.textContent = `已渲染，图示 0/${blockCount}`; mdStatus.style.color = 'var(--accent)';
-      hydratePlantUML(mdPreview).then(({ total, ok, err }) => {
-        if (!err) { mdStatus.textContent = `已渲染（含 ${total} 图）`; mdStatus.style.color = 'var(--accent-2)'; }
-        else      { mdStatus.textContent = `图示 ${ok}/${total} 成功`; mdStatus.style.color = 'var(--warn)'; }
-      });
-    }
-  }, 250);
+  mdTimer = setTimeout(renderMdNow, 250);
+}
+async function prepareMdExport() {
+  clearTimeout(mdTimer);
+  await renderMdNow();
 }
 function bindMdAnchors() {
   mdPreview.querySelectorAll('a[href^="#"]').forEach(a => {
@@ -953,7 +1000,8 @@ document.getElementById('btn-md-md').onclick = () => {
   const title = mdDocs[mdCurrent].title || 'document';
   downloadBlob(new Blob([mdEditor.value], { type: 'text/markdown' }), title + '.md');
 };
-document.getElementById('btn-md-html').onclick = () => {
+document.getElementById('btn-md-html').onclick = async () => {
+  await prepareMdExport();
   const title = mdDocs[mdCurrent].title || 'document';
   const wrap = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${escapeHtml(title)}</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/github.min.css">
@@ -961,12 +1009,13 @@ document.getElementById('btn-md-html').onclick = () => {
 pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto}code{background:#f4f4f4;padding:2px 6px;border-radius:4px}
 pre code{background:transparent;padding:0}table{border-collapse:collapse}th,td{border:1px solid #dfe2e5;padding:6px 12px}th{background:#f6f8fa}
 blockquote{border-left:4px solid #dfe2e5;color:#6a737d;padding:4px 14px;margin:10px 0}
-.plantuml-block{margin:14px 0;padding:12px;background:#fafbfc;border:1px solid #eaecef;border-radius:6px;text-align:center}
-.plantuml-block svg,.plantuml-block img{max-width:100%}
+.plantuml-block,.mermaid-block{margin:14px 0;padding:12px;background:#fafbfc;border:1px solid #eaecef;border-radius:6px;text-align:center;overflow-x:auto}
+.plantuml-block svg,.plantuml-block img,.mermaid-block svg{max-width:100%;height:auto}
 </style></head><body>${mdPreview.innerHTML}</body></html>`;
   downloadBlob(new Blob([wrap], { type: 'text/html' }), title + '.html');
 };
 document.getElementById('btn-md-pdf').onclick = async () => {
+  await prepareMdExport();
   const title = mdDocs[mdCurrent].title || 'document';
   const oldStatus = mdStatus.textContent;
   mdStatus.textContent = '生成 PDF…'; mdStatus.style.color = 'var(--warn)';
@@ -1521,6 +1570,15 @@ be -> oss: 存密文
 { "ok": true, "list": [1,2,3] }
 \`\`\`
 
+## Mermaid 示例
+
+\`\`\`mermaid
+flowchart LR
+  A[Markdown] --> B{图表类型}
+  B -->|Mermaid| C[浏览器本地渲染]
+  B -->|PlantUML| D[远程 SVG]
+\`\`\`
+
 ## 表格
 
 | 视图 | 用途 |
@@ -1529,6 +1587,7 @@ be -> oss: 存密文
 | JSON | JSON 树展开 |
 | JSON Diff | 行级对比 |
 | PlantUML | 实时绘图 |
+| Mermaid | 实时绘图与 Markdown 内嵌 |
 `;
 
 const SAMPLE_JSON = `{
